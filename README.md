@@ -3,6 +3,8 @@
   <br>mihomo · smart + eBPF + Tailscale<br>
 </h1>
 
+> 私有改版说明：本 fork 在 liuran001/mihomo (Alpha) 基础上增加了 oppa 出站协议，详见 [docs/oppa.md](docs/oppa.md)。
+
 <p align="center">
   <a href="https://github.com/liuran001/mihomo/actions"><img src="https://img.shields.io/github/actions/workflow/status/liuran001/mihomo/build.yml?branch=Alpha&style=flat-square&label=build"></a>
   <img src="https://img.shields.io/github/go-mod/go-version/liuran001/mihomo/Alpha?style=flat-square">

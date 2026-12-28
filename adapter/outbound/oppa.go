@@ -50,16 +50,16 @@ func NewOppa(option OppaOption) (*Oppa, error) {
 }
 
 func (o *Oppa) dialTLS(ctx context.Context) (net.Conn, error) {
-	conn, err := o.dialer.DialContext(ctx, "tcp", o.addr)
+	raw, err := o.dialer.DialContext(ctx, "tcp", o.addr)
 	if err != nil {
 		return nil, err
 	}
-	conn, err = vmess.StreamTLSConn(ctx, conn, &vmess.TLSConfig{Host: o.option.SNI, SkipCertVerify: o.option.SkipCertVerify, NameCertVerify: o.option.NameCertVerify, FingerPrint: o.option.Fingerprint})
+	tlsConn, err := vmess.StreamTLSConn(ctx, raw, &vmess.TLSConfig{Host: o.option.SNI, SkipCertVerify: o.option.SkipCertVerify, NameCertVerify: o.option.NameCertVerify, FingerPrint: o.option.Fingerprint})
 	if err != nil {
-		_ = conn.Close()
+		_ = raw.Close()
 		return nil, err
 	}
-	return conn, nil
+	return tlsConn, nil
 }
 
 func metadataAddress(metadata *constant.Metadata) oppa.Address {
