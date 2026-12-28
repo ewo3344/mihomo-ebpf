@@ -57,6 +57,7 @@ const (
 	ZeroTier
 	EasyTier
 	GostRelay
+	Oppa
 )
 
 const (
@@ -248,6 +249,8 @@ func (at AdapterType) String() string {
 		return "EasyTier"
 	case GostRelay:
 		return "GostRelay"
+	case Oppa:
+		return "Oppa"
 	case Relay:
 		return "Relay"
 	case Selector:
