@@ -190,7 +190,8 @@ Field behavior:
 - `dns-mode` (per role): `hijack` intercepts every port-53 flow before any
   bypass policy, `respect_policy` applies the UID/source policy first, `off`
   leaves DNS alone. `respect_bypass` is accepted as an alias of
-  `respect_policy`.
+  `respect_policy`. This includes `exclude-uid`, so an excluded UID's DNS is
+  still hijacked unless `respect_policy` is used.
 - `ipv6` (per role): whether IPv6 flows are intercepted. Defaults to true.
 - `bypass-private-address` (per role): let private destinations (10/8,
   172.16/12, 192.168/16, 100.64/10, 169.254/16, fc00::/7, fe80::/10) past the
@@ -304,7 +305,11 @@ Android uses the same cgroup v2 mechanism but the effective cgroup hierarchy
 and permission model differ by vendor. The auto-detected cgroup path can be
 overridden with `cgroup-path`. Package policy is resolved to Android UIDs and
 `include-android-user` maps a user ID to its per-user UID range. The DNS
-tethering UID is always excluded.
+tethering UID (1052, AID_DNS_TETHER) is not excluded automatically; add
+`exclude-uid: [1052]` to the local role if it should bypass interception. Note
+that `dns-mode: hijack` (the default) intercepts port-53 flows before the UID
+policy, so an excluded UID's DNS is still hijacked; use
+`dns-mode: respect_policy` when the UID policy should also apply to DNS.
 
 From Android 15, netd attaches its own connect, sendmsg and recvmsg programs to
 the cgroup v2 root exclusively, and nothing can attach beside them or below

@@ -125,7 +125,7 @@ listeners:
       ipv6: true                      # 是否接管本机 IPv6
       bypass-private-address: true    # 是否放行私网地址（默认 true）
       include-uid: [0, 1000]          # 仅接管指定 UID（可选）
-      exclude-uid: [1052]             # 排除指定 UID（可选）
+      exclude-uid: []                 # 排除指定 UID（可选；dns-mode: hijack 下对 DNS 不生效，要排除热点 DNS 用 respect_policy + exclude-uid: [1052]）
       bypass-port: [22]               # 本机直连端口
 
     # 下联转发接管配置（旁路由 / 热点网关）
