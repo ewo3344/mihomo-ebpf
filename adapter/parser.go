@@ -23,8 +23,9 @@ func ParseProxy(mapping map[string]any, options ...ProxyOption) (C.Proxy, error)
 	}
 
 	var (
-		proxy outbound.ProxyAdapter
-		err   error
+		proxy           outbound.ProxyAdapter
+		err             error
+		forcedFastupMux bool
 	)
 	switch proxyType {
 	case "ss":
@@ -83,6 +84,20 @@ func ParseProxy(mapping map[string]any, options ...ProxyOption) (C.Proxy, error)
 			break
 		}
 		proxy, err = outbound.NewTrojan(*trojanOption)
+		if err == nil && outbound.IsFastupTrojan(trojanOption.Password, trojanOption.Mpw) {
+			if _, hasMux := mapping["smux"]; !hasMux {
+				wrapped, muxErr := outbound.NewSingMux(outbound.SingMuxOption{
+					Enabled:  true,
+					Protocol: "h2mux",
+				}, proxy)
+				if muxErr != nil {
+					_ = proxy.Close()
+					return nil, muxErr
+				}
+				proxy = wrapped
+				forcedFastupMux = true
+			}
+		}
 	case "hysteria":
 		hyOption := &outbound.HysteriaOption{BasicOption: basicOption}
 		err = decoder.Decode(mapping, hyOption)
@@ -245,7 +260,7 @@ func ParseProxy(mapping map[string]any, options ...ProxyOption) (C.Proxy, error)
 		return nil, err
 	}
 
-	if muxMapping, muxExist := mapping["smux"].(map[string]any); muxExist {
+	if muxMapping, muxExist := mapping["smux"].(map[string]any); muxExist && !forcedFastupMux {
 		muxOption := &outbound.SingMuxOption{}
 		if err := decoder.Decode(muxMapping, muxOption); err != nil {
 			_ = proxy.Close()
