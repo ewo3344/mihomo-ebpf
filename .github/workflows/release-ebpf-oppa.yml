@@ -76,7 +76,7 @@ jobs:
               esac
             done
             gh release upload "${RELEASE_TAG}" dist/*.gz --clobber
-            gh release edit "${RELEASE_TAG}" --title "Mihomo Alpha (Smart + eBPF + Oppa)" --notes "${NOTES}" --prerelease
+            gh release edit "${RELEASE_TAG}" --title "Mihomo Alpha (Smart + eBPF + Oppa)" --notes "${NOTES}" --draft=false --prerelease
           else
             gh release create "${RELEASE_TAG}" dist/*.gz \
               --prerelease \
