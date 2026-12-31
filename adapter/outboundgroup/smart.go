@@ -114,7 +114,21 @@ type SmartOption struct {
 	SampleRate     float64 `group:"sample-rate,omitempty"`
 	PreferASN      bool    `group:"prefer-asn,omitempty"`
 	Tolerance      uint16  `group:"tolerance,omitempty"`
-	Sticky         bool    `group:"sticky,omitempty"`
+	// Sticky is a pointer so an absent key can be told from an explicit
+	// false: absent means the group keeps a target where it is unless a
+	// clearly better node appears (see effectiveSticky), while an explicit
+	// false restores the upstream behaviour of closing the target's live
+	// connections when it moves.
+	Sticky *bool `group:"sticky,omitempty"`
+}
+
+// effectiveSticky is the group's sticky behaviour: a smart group defaults to
+// keeping a target on its node — only a candidate clearly better than the
+// current one by stickyHoldRatio takes it, and nothing but a stuck connection
+// is closed — while an explicit sticky: false restores the upstream behaviour
+// of migrating a target's connections whenever it moves.
+func effectiveSticky(sticky *bool) bool {
+	return sticky == nil || *sticky
 }
 
 type Smart struct {
@@ -254,7 +268,7 @@ func NewSmart(option GroupCommonOption, smartOption SmartOption, emptyFallback C
 		collectData:    smartOption.CollectData,
 		preferASN:      smartOption.PreferASN,
 		tolerance:      smartOption.Tolerance,
-		sticky:         smartOption.Sticky,
+		sticky:         effectiveSticky(smartOption.Sticky),
 		lossSampler:    tcpstats.NewLossSampler(),
 	}
 
