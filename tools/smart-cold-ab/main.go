@@ -43,7 +43,7 @@ func main() {
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
 	bin := fs.String("bin", "", "mihomo binary built with -tags smartab (required)")
 	config := fs.String("config", "", "mihomo config.yaml; its directory is snapshotted for providers (required)")
-	group := fs.String("group", "", "smart group name to compare (informational)")
+	group := fs.String("group", "", "smart group name to filter events for comparison (optional)")
 	targetsFile := fs.String("targets", "", "file with one host:port TCP target per line (required)")
 	out := fs.String("out", "ab-report", "output directory")
 	windows := fs.Int("windows", 20, "max pairing windows (20 x 5 targets = 100 attempts)")
@@ -52,7 +52,6 @@ func main() {
 	ready := fs.Duration("ready", 60*time.Second, "max wait for the mixed port")
 	obs := fs.Duration("observe", 10*time.Second, "per-request observation timeout")
 	keepWork := fs.Bool("keep-work", false, "keep run directories for debugging")
-	_ = group
 	fs.Parse(os.Args[2:])
 
 	if *bin == "" || *config == "" || *targetsFile == "" {
@@ -95,7 +94,7 @@ func main() {
 			if err != nil {
 				fail("window %d arm %s: %v", w, arm, err)
 			}
-			runs = append(runs, ArmRun{Arm: arm, Window: w, Events: evs})
+			runs = append(runs, ArmRun{Arm: arm, Window: w, Events: filterEventsByGroup(evs, *group)})
 			fmt.Printf("window %d arm %s: %d decisions, %d dials\n", w, arm, countType(evs, "decision"), countType(evs, "final"))
 		}
 	}
@@ -193,46 +192,72 @@ func allocPort() (int, error) {
 	return l.Addr().(*net.TCPAddr).Port, nil
 }
 
+func filterEventsByGroup(evs []Event, group string) []Event {
+	if group == "" {
+		return evs
+	}
+	out := make([]Event, 0, len(evs))
+	for _, ev := range evs {
+		if ev.Group == group {
+			out = append(out, ev)
+		}
+	}
+	return out
+}
+
 // patchConfig rewrites the few keys that must not collide with production or
-// between arms: one fresh mixed port, no external controller, TUN off, other
-// inbound ports commented out. Everything else is left byte-for-byte so the
-// health-check and provider behaviour stay exactly as configured.
+// between arms: one fresh mixed port, no external controller, TUN/eBPF off,
+// DNS listen disabled, and other inbound ports commented out. Everything else
+// is left byte-for-byte so the health-check and provider behaviour stay exactly
+// as configured.
 func patchConfig(text string, mixedPort int) (string, error) {
 	lines := strings.Split(text, "\n")
 	out := make([]string, 0, len(lines)+2)
-	inTun := false
+	section := ""
 	sawMixed := false
 	for _, line := range lines {
 		trimmed := strings.TrimSpace(line)
 		indent := len(line) - len(strings.TrimLeft(line, " \t"))
-		if inTun {
+		if section != "" {
 			if trimmed == "" || strings.HasPrefix(trimmed, "#") {
 				out = append(out, line)
 				continue
 			}
 			if indent > 0 {
-				if strings.HasPrefix(trimmed, "enable:") {
-					out = append(out, line[:indent]+"enable: false")
-				} else {
-					out = append(out, line)
+				switch section {
+				case "tun", "ebpf":
+					if strings.HasPrefix(trimmed, "enable:") {
+						out = append(out, line[:indent]+"enable: false")
+						continue
+					}
+				case "dns":
+					if strings.HasPrefix(trimmed, "listen:") {
+						out = append(out, line[:indent]+"# [smart-cold-ab] disabled: "+trimmed)
+						continue
+					}
 				}
+				out = append(out, line)
 				continue
 			}
-			inTun = false
+			section = ""
 		}
 		if indent == 0 && trimmed != "" && !strings.HasPrefix(trimmed, "#") {
 			key, _, hasColon := strings.Cut(trimmed, ":")
 			if hasColon {
 				switch strings.TrimSpace(key) {
 				case "tun":
-					inTun = true
+					section = "tun"
+				case "ebpf":
+					section = "ebpf"
+				case "dns":
+					section = "dns"
 				case "listeners", "tproxy-port", "redir-port":
 					return "", fmt.Errorf("config uses %q which smart-cold-ab does not support; use a plain inbound config for the experiment", strings.TrimSpace(key))
 				case "mixed-port":
 					out = append(out, fmt.Sprintf("mixed-port: %d", mixedPort))
 					sawMixed = true
 					continue
-				case "port", "socks-port", "external-controller", "external-controller-tls":
+				case "port", "socks-port", "external-controller", "external-controller-tls", "external-controller-unix", "external-controller-pipe":
 					out = append(out, "# [smart-cold-ab] disabled: "+trimmed)
 					continue
 				}
@@ -247,9 +272,9 @@ func patchConfig(text string, mixedPort int) (string, error) {
 }
 
 // copyTree snapshots the config directory (providers included) while skipping
-// volatile state: cache databases and logs. A fresh run directory therefore
-// starts with the frozen provider snapshot and no learned history — the cold
-// state the experiment requires.
+// volatile state, runtime sockets, large binaries and backups. A fresh run
+// directory therefore starts with the frozen provider snapshot and no learned
+// history — the cold state the experiment requires.
 func copyTree(src, dst string) error {
 	return filepath.WalkDir(src, func(p string, d os.DirEntry, err error) error {
 		if err != nil {
@@ -264,10 +289,18 @@ func copyTree(src, dst string) error {
 		}
 		name := d.Name()
 		if d.IsDir() {
-			if name == ".git" {
+			switch name {
+			case ".git", "run", "backup", "dashboard":
 				return filepath.SkipDir
 			}
 			return os.MkdirAll(filepath.Join(dst, rel), 0o755)
+		}
+		if !d.Type().IsRegular() {
+			return nil
+		}
+		switch name {
+		case "mihomo", "mihomo.prev":
+			return nil
 		}
 		lower := strings.ToLower(name)
 		if strings.HasSuffix(lower, ".db") || strings.HasSuffix(lower, ".log") {

@@ -33,10 +33,14 @@ jobs:
           go-version: "1.26"
           cache: true
 
-      - name: Run oppa tests
+      - name: Run tests
         run: |
           go test ./transport/oppa/...
-          go test ./adapter -run TestParseOppaProxy -v
+          go test ./adapter -run 'TestParseOppaProxy|TestParseFastup' -v
+          go test ./adapter/outbound -run 'TestFastup' -v
+          go test ./adapter/outboundgroup/...
+          go test -tags smartab ./adapter/outboundgroup/...
+          go test ./tools/smart-cold-ab/...
 
       - name: Build and package release assets
         run: |

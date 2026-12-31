@@ -278,10 +278,9 @@ func TestColdStartHashDoesNotTriggerOutsideTheColdPath(t *testing.T) {
 		t.Fatalf("an empty target should keep subscription order, got %q first", selected[0].Name())
 	}
 
-	// not a cold start (weights present): the pinned order stands
+	// not a cold start (nil weights = pinned list): the pinned order stands
 	pinnedNames := []string{"node-005", "node-006"}
-	pinnedWeights := []float64{1, 0.5}
-	selected, _ = s.filterProxies(metadata, wildcard, pinnedNames, pinnedWeights, all, maxSelected, false, false)
+	selected, _ = s.filterProxies(metadata, wildcard, pinnedNames, nil, all, maxSelected, false, false)
 	if len(selected) != 2 || selected[0].Name() != "node-005" || selected[1].Name() != "node-006" {
 		t.Fatalf("a pinned list must pass through unchanged, got %v", namesOf(selected))
 	}
@@ -290,6 +289,32 @@ func TestColdStartHashDoesNotTriggerOutsideTheColdPath(t *testing.T) {
 	selected, _ = s.filterProxies(metadata, wildcard, nil, nil, all, maxSelected, false, false)
 	if selected[0].Name() != "node-000" {
 		t.Fatalf("a non-cold nil-weights fallback should keep subscription order, got %q first", selected[0].Name())
+	}
+}
+
+// Regression test: learned candidates (weights != nil) must still be padded
+// with fallback nodes up to maxSelected so a dial failure on the preferred
+// node can fail over instead of retrying the single learned node.
+func TestLearnedWeightsStillPadFallbackCandidates(t *testing.T) {
+	s := coldStartGroup(t, fmt.Sprintf("learned-pad-%d", capabilityTestSequence.Add(1)))
+	all := coldStartProxies(40)
+	metadata, wildcard := coldStartTarget(7)
+
+	selected, _ := s.filterProxies(metadata, wildcard, []string{"node-005"}, []float64{1.0}, all, maxSelected, false, false)
+	if len(selected) != maxSelected {
+		t.Fatalf("learned list with weights must be padded to %d candidates for failover, got %d (%v)", maxSelected, len(selected), namesOf(selected))
+	}
+	if selected[0].Name() != "node-005" {
+		t.Fatalf("learned node must stay first, got %q", selected[0].Name())
+	}
+
+	// Multiple learned nodes with weights keep their head order and still pad.
+	selected, _ = s.filterProxies(metadata, wildcard, []string{"node-005", "node-006"}, []float64{1.0, 0.5}, all, maxSelected, false, false)
+	if len(selected) != maxSelected {
+		t.Fatalf("multi-node learned list with weights must be padded to %d candidates, got %d", maxSelected, len(selected))
+	}
+	if selected[0].Name() != "node-005" || selected[1].Name() != "node-006" {
+		t.Fatalf("learned nodes must stay at the head, got %v", namesOf(selected[:2]))
 	}
 }
 

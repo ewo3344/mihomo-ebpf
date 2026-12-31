@@ -875,7 +875,7 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names
 		selected = append(selected, proxy)
 	}
 	// a pinned candidate list is used as is, it is not padded from the rest
-	if len(names) > 0 && len(selected) > 0 {
+	if weights == nil && len(selected) > 0 {
 		return selected, softSkipped
 	}
 
@@ -956,25 +956,35 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names
 	// probed; once any candidate gains a measured latency the group is back
 	// on its ordinary ranking.
 	measured := 0
-	for _, kp := range filtered {
-		if kp.proxy.LastDelayForTestUrl(s.testUrl) != missingDelay {
-			measured++
+	recording := coldStart && smartABRecording()
+	if coldStart {
+		for _, kp := range filtered {
+			if kp.proxy.LastDelayForTestUrl(s.testUrl) != missingDelay {
+				measured++
+				if !recording {
+					break
+				}
+			}
 		}
 	}
 	unmeasured := measured == 0
 	coldEligible := coldStart && unmeasured && metadata != nil && metadata.SmartTarget != "" && len(filtered) > minCount
 	useColdHash := coldEligible && smartABHRWEnabled()
 	var abDigest string
-	if coldStart && smartABRecording() {
+	if recording {
 		if coldEligible {
 			abDigest = smartABDigest(filtered)
+		}
+		scopedTarget := ""
+		if metadata != nil {
+			scopedTarget = smart.NetScopedTarget(metadata.SmartTarget, isUDP)
 		}
 		defer func() {
 			first := ""
 			if len(selected) > 0 {
 				first = selected[0].Name()
 			}
-			smartABRecordDecision(s.Name(), smart.NetScopedTarget(metadata.SmartTarget, isUDP), isUDP,
+			smartABRecordDecision(s.Name(), scopedTarget, isUDP,
 				len(filtered), measured, coldEligible, useColdHash, abDigest, first)
 		}()
 	}
