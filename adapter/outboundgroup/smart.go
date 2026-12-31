@@ -327,6 +327,10 @@ func (s *Smart) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, 
 	chosen := s.store.UnwrapEpoch()
 
 	tryDial := func(proxies []C.Proxy, pinned bool, keepPin bool) (C.Conn, error) {
+		var ab *smartABRun
+		if smartABRecording() && !pinned {
+			ab = newSmartABRun(s.Name(), smart.NetScopedTarget(metadata.SmartTarget, metadata.NetWork == C.UDP), metadata.NetWork == C.UDP)
+		}
 		var finalErr error
 		for i := 0; i < maxRetries; i++ {
 			batch, timeout := getBatch(proxies, i, pinned)
@@ -339,8 +343,15 @@ func (s *Smart) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, 
 			p, c, connectTime, err := s.ParallelDialContext(ctxDial, batch, metadata, start, s.singleDialContext)
 			cancel()
 
+			if ab != nil && i == 0 && len(batch) > 0 {
+				ab.First(batch[0].Name(), err == nil, time.Since(start))
+			}
+
 			if err != nil {
 				if tunnel.ShouldStopRetry(err) {
+					if ab != nil {
+						ab.Final(false, ab.elapsed())
+					}
 					return nil, err
 				}
 				finalErr = err
@@ -349,10 +360,16 @@ func (s *Smart) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, 
 					s.adoptUnwrapWinner(metadata, p, chosen)
 				}
 				s.onDialSuccess()
+				if ab != nil {
+					ab.Final(true, ab.elapsed())
+				}
 				return s.WrapConnWithMetric(c, p, metadata, connectTime), nil
 			}
 		}
 
+		if ab != nil {
+			ab.Final(false, ab.elapsed())
+		}
 		s.store.DeleteUnwrapResult(s.Name(), s.configName, s.unwrapKey(metadata))
 
 		s.groupDialFailed(proxies, finalErr)
@@ -795,6 +812,18 @@ func (s *Smart) Proxies() []C.Proxy {
 	return s.GetProxies(false)
 }
 
+type sortKey struct {
+	delay     uint16
+	suspected bool
+	factor    float64
+	index     int
+}
+
+type keyedProxy struct {
+	proxy C.Proxy
+	key   sortKey
+}
+
 func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names []string, weights []float64, all []C.Proxy, minCount int, isUDP bool, coldStart bool) ([]C.Proxy, bool) {
 	blockedNodes := s.store.GetBlockedNodes(s.Name(), s.configName)
 	lookupTarget, extraTargets := failLookupTargets(metadata, isUDP)
@@ -859,17 +888,6 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names
 	}
 
 	hasPriority := len(s.policyPriority) > 0
-
-	type sortKey struct {
-		delay     uint16
-		suspected bool
-		factor    float64
-		index     int
-	}
-	type keyedProxy struct {
-		proxy C.Proxy
-		key   sortKey
-	}
 
 	ranked := make([]keyedProxy, len(all))
 	for i, p := range all {
@@ -937,14 +955,29 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names
 	// stable rendezvous hash instead. Nothing is written and nothing is
 	// probed; once any candidate gains a measured latency the group is back
 	// on its ordinary ranking.
-	unmeasured := true
+	measured := 0
 	for _, kp := range filtered {
 		if kp.proxy.LastDelayForTestUrl(s.testUrl) != missingDelay {
-			unmeasured = false
-			break
+			measured++
 		}
 	}
-	useColdHash := coldStart && unmeasured && metadata != nil && metadata.SmartTarget != "" && len(filtered) > minCount
+	unmeasured := measured == 0
+	coldEligible := coldStart && unmeasured && metadata != nil && metadata.SmartTarget != "" && len(filtered) > minCount
+	useColdHash := coldEligible && smartABHRWEnabled()
+	var abDigest string
+	if coldStart && smartABRecording() {
+		if coldEligible {
+			abDigest = smartABDigest(filtered)
+		}
+		defer func() {
+			first := ""
+			if len(selected) > 0 {
+				first = selected[0].Name()
+			}
+			smartABRecordDecision(s.Name(), smart.NetScopedTarget(metadata.SmartTarget, isUDP), isUDP,
+				len(filtered), measured, coldEligible, useColdHash, abDigest, first)
+		}()
+	}
 	if useColdHash {
 		seed := coldStartSeed(s.Name(), smart.NetScopedTarget(metadata.SmartTarget, isUDP))
 		type coldEntry struct {
