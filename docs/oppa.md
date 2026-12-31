@@ -2,7 +2,7 @@
 
 ## 这个仓库是什么
 
-本仓库是 [liuran001/mihomo](https://github.com/liuran001/mihomo) 的 **Alpha 分支**（基于 smart 内核并合入 eBPF 透明入站）的私有改版，在此基础上新增了 `oppa` 出站协议。
+本仓库是 [liuran001/mihomo](https://github.com/liuran001/mihomo) 的 **Alpha 分支**（基于 smart 内核并合入 eBPF 透明入站）的自定义改版，在此基础上新增了 `oppa` 出站协议。
 
 `oppa` 协议实现移植自 `llyufenggotest/Clash.Meta-custom`（GPL-3.0 许可）。
 

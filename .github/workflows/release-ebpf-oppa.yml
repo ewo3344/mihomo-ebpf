@@ -1,0 +1,85 @@
+name: Release eBPF + Oppa
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - "docs/**"
+      - "README.md"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-ebpf-oppa-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CGO_ENABLED: "0"
+  EBPF_TAGS: "with_gvisor with_ebpf"
+  RELEASE_TAG: "Prerelease-Alpha"
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+          cache: true
+
+      - name: Run oppa tests
+        run: |
+          go test ./transport/oppa/...
+          go test ./adapter -run TestParseOppaProxy -v
+
+      - name: Build and package release assets
+        run: |
+          set -euo pipefail
+          SHORT=$(git rev-parse --short HEAD)
+          VERSION="alpha-smart-${SHORT}-ebpf-oppa"
+          BUILDTIME=$(date -u)
+          LDFLAGS="-X 'github.com/metacubex/mihomo/constant.Version=${VERSION}' -X 'github.com/metacubex/mihomo/constant.BuildTime=${BUILDTIME}' -w -s -buildid="
+          mkdir -p dist
+
+          GOOS=linux GOARCH=amd64 GOAMD64=v3 go build -tags "${EBPF_TAGS}" -trimpath -ldflags "${LDFLAGS}" -o dist/mihomo-linux-amd64-v3-${VERSION} .
+          GOOS=linux GOARCH=arm64 go build -tags "${EBPF_TAGS}" -trimpath -ldflags "${LDFLAGS}" -o dist/mihomo-linux-arm64-${VERSION} .
+          GOOS=android GOARCH=arm64 go build -tags "${EBPF_TAGS}" -trimpath -ldflags "${LDFLAGS}" -o dist/mihomo-android-arm64-v8-${VERSION} .
+
+          ./dist/mihomo-linux-amd64-v3-${VERSION} -v
+
+          gzip -9 dist/mihomo-linux-amd64-v3-${VERSION}
+          gzip -9 dist/mihomo-linux-arm64-${VERSION}
+          gzip -9 dist/mihomo-android-arm64-v8-${VERSION}
+          echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
+          echo "SHORT=${SHORT}" >> "$GITHUB_ENV"
+          ls -lh dist/
+
+      - name: Publish Prerelease-Alpha
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          NOTES="Built from main (${SHORT}) with with_gvisor, with_ebpf, and oppa protocol support."
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            OLD_ASSETS=$(gh release view "${RELEASE_TAG}" --json assets --jq '.assets[].name')
+            for asset in ${OLD_ASSETS}; do
+              case "${asset}" in
+                mihomo-linux-amd64-v3-*.gz|mihomo-linux-arm64-*.gz|mihomo-android-arm64-v8-*.gz)
+                  gh release delete-asset "${RELEASE_TAG}" "${asset}" --yes || true
+                  ;;
+              esac
+            done
+            gh release upload "${RELEASE_TAG}" dist/*.gz --clobber
+            gh release edit "${RELEASE_TAG}" --title "Mihomo Alpha (Smart + eBPF + Oppa)" --notes "${NOTES}" --prerelease
+          else
+            gh release create "${RELEASE_TAG}" dist/*.gz \
+              --prerelease \
+              --title "Mihomo Alpha (Smart + eBPF + Oppa)" \
+              --notes "${NOTES}"
+          fi
