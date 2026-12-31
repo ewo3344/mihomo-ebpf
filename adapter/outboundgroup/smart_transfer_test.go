@@ -208,7 +208,7 @@ func TestFilterProxiesPassesOverANodeRuledSlowForTheSite(t *testing.T) {
 	}
 
 	pinned := []string{"node-a"}
-	selected, softSkipped := s.filterProxies(request("user", transferSite), transferSite, pinned, nil, all, 10, false)
+	selected, softSkipped := s.filterProxies(request("user", transferSite), transferSite, pinned, nil, all, 10, false, false)
 	if got := names(selected); len(got) != 1 || got[0] != "node-b" {
 		t.Fatalf("a dial for the site was given %v, want only the node not ruled out", got)
 	}
@@ -216,12 +216,12 @@ func TestFilterProxiesPassesOverANodeRuledSlowForTheSite(t *testing.T) {
 		t.Fatal("passing over the pinned node was not reported, so this site's dial would move the whole target's pin")
 	}
 
-	selected, _ = s.filterProxies(request("user", "youtube.com"), "youtube.com", pinned, nil, all, 10, false)
+	selected, _ = s.filterProxies(request("user", "youtube.com"), "youtube.com", pinned, nil, all, 10, false, false)
 	if got := names(selected); len(got) != 1 || got[0] != "node-a" {
 		t.Fatalf("a dial for another site was given %v, want the pinned node", got)
 	}
 
-	selected, _ = s.filterProxies(request("user", transferSite), transferSite, pinned, nil, all[:1], 10, false)
+	selected, _ = s.filterProxies(request("user", transferSite), transferSite, pinned, nil, all[:1], 10, false, false)
 	if got := names(selected); len(got) != 1 || got[0] != "node-a" {
 		t.Fatalf("with no other node the dial was given %v, want the ruled out node as the last resort", got)
 	}

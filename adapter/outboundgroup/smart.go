@@ -1,7 +1,10 @@
 package outboundgroup
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -58,8 +61,16 @@ const (
 	maxSelected = 10
 
 	deterministicDialPrefix = 3
-	parallelDials           = 5
-	connectThreshold        = 5.0
+
+	// missingDelay is what LastDelayForTestUrl answers when a node has no
+	// usable latency for the test url: it is dead, or it was never measured.
+	missingDelay = 0xffff
+
+	// coldStartHashTag namespaces the cold-start rendezvous hash so scores
+	// never collide with another consumer of SHA-256.
+	coldStartHashTag = "mihomo-smart-cold-start-v1"
+	parallelDials    = 5
+	connectThreshold = 5.0
 
 	floodWindow    = 2 * time.Second
 	floodThreshold = 50
@@ -784,7 +795,7 @@ func (s *Smart) Proxies() []C.Proxy {
 	return s.GetProxies(false)
 }
 
-func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names []string, weights []float64, all []C.Proxy, minCount int, isUDP bool) ([]C.Proxy, bool) {
+func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names []string, weights []float64, all []C.Proxy, minCount int, isUDP bool, coldStart bool) ([]C.Proxy, bool) {
 	blockedNodes := s.store.GetBlockedNodes(s.Name(), s.configName)
 	lookupTarget, extraTargets := failLookupTargets(metadata, isUDP)
 	wtFailNodes, _, _, wtBlocked := s.store.GetHostStatus(s.Name(), s.configName, lookupTarget, int(s.hostFailLimit.Load()), extraTargets...)
@@ -835,7 +846,7 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names
 		selected = append(selected, proxy)
 	}
 	// a pinned candidate list is used as is, it is not padded from the rest
-	if weights == nil && len(selected) > 0 {
+	if len(names) > 0 && len(selected) > 0 {
 		return selected, softSkipped
 	}
 
@@ -919,7 +930,48 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names
 		filtered = append(filtered, kp)
 	}
 
-	sort.SliceStable(filtered, func(i, j int) bool { return less(filtered[i].key, filtered[j].key) })
+	// A cold-start refresh has no learned weights, no pin and no current to
+	// keep, and not one qualifying candidate carries a measured latency.
+	// Ranking by delay would then fall through to subscription order and send
+	// every new target at the same first node, so the picks are spread with a
+	// stable rendezvous hash instead. Nothing is written and nothing is
+	// probed; once any candidate gains a measured latency the group is back
+	// on its ordinary ranking.
+	unmeasured := true
+	for _, kp := range filtered {
+		if kp.proxy.LastDelayForTestUrl(s.testUrl) != missingDelay {
+			unmeasured = false
+			break
+		}
+	}
+	useColdHash := coldStart && unmeasured && metadata != nil && metadata.SmartTarget != "" && len(filtered) > minCount
+	if useColdHash {
+		seed := coldStartSeed(s.Name(), smart.NetScopedTarget(metadata.SmartTarget, isUDP))
+		type coldEntry struct {
+			kp       keyedProxy
+			score    [32]byte
+			provider string
+		}
+		entries := make([]coldEntry, len(filtered))
+		for i, kp := range filtered {
+			provider := kp.proxy.ProxyInfo().ProviderName
+			entries[i] = coldEntry{kp: kp, provider: provider, score: coldStartScore(seed, provider, kp.proxy.Name())}
+		}
+		sort.SliceStable(entries, func(i, j int) bool {
+			if c := bytes.Compare(entries[i].score[:], entries[j].score[:]); c != 0 {
+				return c > 0
+			}
+			if entries[i].provider != entries[j].provider {
+				return entries[i].provider < entries[j].provider
+			}
+			return entries[i].kp.proxy.Name() < entries[j].kp.proxy.Name()
+		})
+		for i := range entries {
+			filtered[i] = entries[i].kp
+		}
+	} else {
+		sort.SliceStable(filtered, func(i, j int) bool { return less(filtered[i].key, filtered[j].key) })
+	}
 
 	for _, kp := range filtered {
 		selected = append(selected, kp.proxy)
@@ -991,6 +1043,38 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names
 		}
 	}
 	return selected, softSkipped
+}
+
+func writeLenPrefixed(h io.Writer, field string) {
+	var length [8]byte
+	binary.BigEndian.PutUint64(length[:], uint64(len(field)))
+	_, _ = h.Write(length[:])
+	_, _ = h.Write([]byte(field))
+}
+
+// coldStartSeed derives the per-refresh rendezvous seed from the group and the
+// network-scoped target, so two groups, two targets, or TCP and UDP never
+// share an ordering.
+func coldStartSeed(group, scopedTarget string) [32]byte {
+	h := sha256.New()
+	h.Write([]byte(coldStartHashTag))
+	writeLenPrefixed(h, group)
+	writeLenPrefixed(h, scopedTarget)
+	var seed [32]byte
+	copy(seed[:], h.Sum(nil))
+	return seed
+}
+
+// coldStartScore is the rendezvous weight of one candidate: the node only ever
+// ranks against this score, none of it reaches the learned weights.
+func coldStartScore(seed [32]byte, provider, name string) [32]byte {
+	h := sha256.New()
+	h.Write(seed[:])
+	writeLenPrefixed(h, provider)
+	writeLenPrefixed(h, name)
+	var score [32]byte
+	copy(score[:], h.Sum(nil))
+	return score
 }
 
 // selectProxies returns the nodes to dial and whether the target is already pinned to
@@ -1102,7 +1186,9 @@ func (s *Smart) selectProxies(metadata *C.Metadata, proxies []C.Proxy) ([]C.Prox
 		pinned = false
 	}
 
-	filtered, softSkipped := s.filterProxies(metadata, wildcardTarget, resultNames, resultWeights, proxies, maxSelected, isUDP)
+	// a truly cold target: nothing learned, nothing pinned, nothing kept
+	coldStart := !pinned && len(resultNames) == 0 && resultWeights == nil
+	filtered, softSkipped := s.filterProxies(metadata, wildcardTarget, resultNames, resultWeights, proxies, maxSelected, isUDP, coldStart)
 	return filtered, pinned, pinned && softSkipped
 }
 
