@@ -71,6 +71,9 @@ type HealthCheck struct {
 	workMu         sync.Mutex
 	workClosing    bool
 	workWG         sync.WaitGroup
+	backoffMu      sync.Mutex
+	failStreak     map[string]int
+	skipRounds     map[string]int
 }
 
 func (hc *HealthCheck) process() {
@@ -150,7 +153,7 @@ func (hc *HealthCheck) process() {
 		automaticRunning = true
 		version := hc.currentProxyVersion()
 		go func() {
-			hc.check()
+			hc.checkAutomatic()
 			select {
 			case hc.automaticDone <- version:
 			case <-hc.ctx.Done():
@@ -281,6 +284,19 @@ func (hc *HealthCheck) setProxies(proxies []C.Proxy) {
 	hc.proxies = append([]C.Proxy(nil), proxies...)
 	hc.proxyVersion++
 	hc.mu.Unlock()
+
+	keep := make(map[string]struct{}, len(proxies))
+	for _, p := range proxies {
+		keep[p.Name()] = struct{}{}
+	}
+	hc.backoffMu.Lock()
+	for name := range hc.failStreak {
+		if _, ok := keep[name]; !ok {
+			delete(hc.failStreak, name)
+			delete(hc.skipRounds, name)
+		}
+	}
+	hc.backoffMu.Unlock()
 }
 
 func (hc *HealthCheck) registerHealthCheckTask(url string, expectedStatus utils.IntRanges[uint16], filter string, interval uint) {
@@ -374,6 +390,43 @@ func (hc *HealthCheck) scheduleCheck() {
 }
 
 func (hc *HealthCheck) check() {
+	hc.runCheck(false)
+}
+
+func (hc *HealthCheck) checkAutomatic() {
+	hc.runCheck(true)
+}
+
+func (hc *HealthCheck) shouldSkipAutomatic(name string) bool {
+	hc.backoffMu.Lock()
+	defer hc.backoffMu.Unlock()
+	if rem := hc.skipRounds[name]; rem > 0 {
+		hc.skipRounds[name] = rem - 1
+		return true
+	}
+	return false
+}
+
+func (hc *HealthCheck) recordAutomaticResult(name string, alive bool) {
+	hc.backoffMu.Lock()
+	defer hc.backoffMu.Unlock()
+	if alive {
+		delete(hc.failStreak, name)
+		delete(hc.skipRounds, name)
+		return
+	}
+	if hc.failStreak == nil {
+		hc.failStreak = make(map[string]int)
+		hc.skipRounds = make(map[string]int)
+	}
+	streak := hc.failStreak[name] + 1
+	hc.failStreak[name] = streak
+	if streak >= 3 {
+		hc.skipRounds[name] = min(1<<(streak-3), 5)
+	}
+}
+
+func (hc *HealthCheck) runCheck(automatic bool) {
 	if !hc.beginWork() {
 		return
 	}
@@ -391,11 +444,11 @@ func (hc *HealthCheck) check() {
 
 		// execute default health check
 		option := &extraOption{filters: nil, expectedStatus: hc.expectedStatus}
-		hc.execute(b, proxies, hc.url, id, option)
+		hc.execute(b, proxies, hc.url, id, option, automatic)
 
 		// execute extra health check
 		for _, task := range tasks {
-			hc.execute(b, proxies, task.url, id, task.option)
+			hc.execute(b, proxies, task.url, id, task.option, false)
 		}
 		_ = b.Wait()
 		log.Debugln("Finish A Health Checking {%s}", id)
@@ -417,7 +470,7 @@ func (hc *HealthCheck) snapshotTasks() ([]C.Proxy, []healthCheckTask) {
 	return hc.proxies, hc.extraTasks
 }
 
-func (hc *HealthCheck) execute(b *errgroup.Group, proxies []C.Proxy, url, uid string, option *extraOption) {
+func (hc *HealthCheck) execute(b *errgroup.Group, proxies []C.Proxy, url, uid string, option *extraOption, automatic bool) {
 	url = strings.TrimSpace(url)
 	if len(url) == 0 {
 		log.Debugln("Health Check has been skipped due to testUrl is empty, {%s}", uid)
@@ -440,6 +493,9 @@ func (hc *HealthCheck) execute(b *errgroup.Group, proxies []C.Proxy, url, uid st
 				continue
 			}
 		}
+		if automatic && hc.shouldSkipAutomatic(proxy.Name()) {
+			continue
+		}
 
 		p := proxy
 		b.Go(func() error {
@@ -447,7 +503,11 @@ func (hc *HealthCheck) execute(b *errgroup.Group, proxies []C.Proxy, url, uid st
 			defer cancel()
 			log.Debugln("Health Checking, proxy: %s, url: %s, id: {%s}", p.Name(), url, uid)
 			_, _ = p.URLTest(ctx, url, expectedStatus)
-			log.Debugln("Health Checked, proxy: %s, url: %s, alive: %t, delay: %d ms uid: {%s}", p.Name(), url, p.AliveForTestUrl(url), p.LastDelayForTestUrl(url), uid)
+			alive := p.AliveForTestUrl(url)
+			if automatic {
+				hc.recordAutomaticResult(p.Name(), alive)
+			}
+			log.Debugln("Health Checked, proxy: %s, url: %s, alive: %t, delay: %d ms uid: {%s}", p.Name(), url, alive, p.LastDelayForTestUrl(url), uid)
 			return nil
 		})
 	}

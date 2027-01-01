@@ -55,7 +55,7 @@ func TestSmartABRecordsEligibilityTruthfully(t *testing.T) {
 	t.Setenv("SMART_AB_LOG", dir+"/ab.jsonl")
 
 	s := coldStartGroup(t, strings.ToLower("abTruth"))
-	all := coldStartProxies(10) // N=10: below the trigger's strict inequality
+	all := coldStartProxies(coldStartMinPool - 1) // below the trigger threshold
 	md, target := coldStartTarget(0)
 	p, _ := s.filterProxies(md, target, nil, nil, all, maxSelected, false, true)
 	if len(p) == 0 {

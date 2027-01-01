@@ -66,6 +66,10 @@ const (
 	// usable latency for the test url: it is dead, or it was never measured.
 	missingDelay = 0xffff
 
+	// coldStartMinPool is the minimum qualifying candidate count before
+	// cold-start rendezvous ordering spreads first dials.
+	coldStartMinPool = 4
+
 	// coldStartHashTag namespaces the cold-start rendezvous hash so scores
 	// never collide with another consumer of SHA-256.
 	coldStartHashTag = "mihomo-smart-cold-start-v1"
@@ -196,6 +200,8 @@ type Smart struct {
 	probeThrottle smart.ProbeThrottle
 	lossSampler   *tcpstats.LossSampler
 	transfers     smart.TransferWatch
+	ttfb          smart.TTFBWatch
+	stability     smart.StabilityWatch
 	unanswered    smart.UnansweredWatch
 	decisions     smart.DecisionLog
 
@@ -540,6 +546,7 @@ func (s *Smart) groupDialFailed(proxies []C.Proxy, err error) {
 		if t == C.Direct || t == C.Compatible || t == C.Reject || t == C.Pass || t == C.RejectDrop {
 			continue
 		}
+		s.stability.NoteFailure(p.Name(), time.Now())
 		s.onDialFailed(t, err, s.healthCheck)
 		return
 	}
@@ -699,9 +706,14 @@ func (s *Smart) WrapConnWithMetric(c C.Conn, proxy C.Proxy, metadata *C.Metadata
 	}
 
 	c = callback.NewFirstReadCallBackConn(c, func(err error) {
-		firstReadLatency.Store(time.Since(start).Milliseconds())
+		took := time.Since(start)
+		firstReadLatency.Store(took.Milliseconds())
 		if err != nil {
 			firstReadErr.Store(err)
+			return
+		}
+		if metadata.NetWork != C.UDP {
+			s.noteFirstByte(metadata, proxy.Name(), took)
 		}
 	})
 
@@ -830,11 +842,24 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names
 	wtFailNodes, _, _, wtBlocked := s.store.GetHostStatus(s.Name(), s.configName, lookupTarget, int(s.hostFailLimit.Load()), extraTargets...)
 	now := time.Now()
 	s.exitWatch.Backfill(s.ctx, wildcardTarget, all)
-	// Nodes ruled out for delivering this site slowly. They are passed over
-	// like a host block, and stay in the last-resort picks below.
+	// Nodes ruled out for delivering this site slowly or answering with high TTFB.
+	// They are passed over like a host block, and stay in the last-resort picks below.
 	var slowNodes map[string]bool
 	if !isUDP {
-		slowNodes = s.transfers.SlowNodes(wildcardTarget, now)
+		if ts := s.transfers.SlowNodes(wildcardTarget, now); len(ts) > 0 {
+			slowNodes = make(map[string]bool, len(ts))
+			for k, v := range ts {
+				slowNodes[k] = v
+			}
+		}
+		if fs := s.ttfb.SlowNodes(wildcardTarget, now); len(fs) > 0 {
+			if slowNodes == nil {
+				slowNodes = make(map[string]bool, len(fs))
+			}
+			for k, v := range fs {
+				slowNodes[k] = v
+			}
+		}
 	}
 
 	var proxyByName map[string]C.Proxy
@@ -891,13 +916,27 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names
 
 	ranked := make([]keyedProxy, len(all))
 	for i, p := range all {
+		name := p.Name()
+		alive := p.AliveForTestUrl(s.testUrl)
+		s.stability.NoteTransition(name, alive, now)
+		delay := adapter.AddCapabilityPenalty(p.LastDelayForTestUrl(s.testUrl), p, s.preferUDP, s.preferIPv6)
+		if delay != missingDelay {
+			if stab := s.stability.Factor(name, now); stab < 1.0 {
+				penalty := uint16((1.0 - stab) * 400.0)
+				if uint32(delay)+uint32(penalty) >= missingDelay {
+					delay = missingDelay - 1
+				} else {
+					delay += penalty
+				}
+			}
+		}
 		key := sortKey{
-			delay:     adapter.AddCapabilityPenalty(p.LastDelayForTestUrl(s.testUrl), p, s.preferUDP, s.preferIPv6),
+			delay:     delay,
 			index:     i,
-			suspected: s.exitWatch.Suspected(wildcardTarget, p.Name()),
+			suspected: s.exitWatch.Suspected(wildcardTarget, name),
 		}
 		if hasPriority {
-			key.factor = s.getPriorityFactor(p.Name())
+			key.factor = s.getPriorityFactor(name)
 		}
 		ranked[i] = keyedProxy{proxy: p, key: key}
 	}
@@ -968,7 +1007,7 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names
 		}
 	}
 	unmeasured := measured == 0
-	coldEligible := coldStart && unmeasured && metadata != nil && metadata.SmartTarget != "" && len(filtered) > minCount
+	coldEligible := coldStart && unmeasured && metadata != nil && metadata.SmartTarget != "" && len(filtered) >= coldStartMinPool
 	useColdHash := coldEligible && smartABHRWEnabled()
 	var abDigest string
 	if recording {
@@ -1001,6 +1040,12 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names
 			entries[i] = coldEntry{kp: kp, provider: provider, score: coldStartScore(seed, provider, kp.proxy.Name())}
 		}
 		sort.SliceStable(entries, func(i, j int) bool {
+			if entries[i].kp.key.suspected != entries[j].kp.key.suspected {
+				return !entries[i].kp.key.suspected
+			}
+			if hasPriority && entries[i].kp.key.factor != entries[j].kp.key.factor {
+				return entries[i].kp.key.factor > entries[j].kp.key.factor
+			}
 			if c := bytes.Compare(entries[i].score[:], entries[j].score[:]); c != 0 {
 				return c > 0
 			}
@@ -1790,6 +1835,13 @@ func (s *Smart) recordConnectionStats(metadata *C.Metadata, proxy C.Proxy,
 		calculatedWeight, ModelPredicted = s.weightModel.PredictWeight(input, priorityFactor)
 	} else {
 		calculatedWeight, ModelPredicted = smart.CalculateWeight(input, priorityFactor)
+	}
+	nowStats := time.Now()
+	if err != nil {
+		s.stability.NoteFailure(proxyName, nowStats)
+	}
+	if stab := s.stability.Factor(proxyName, nowStats); stab < 1.0 {
+		calculatedWeight *= stab
 	}
 
 	// a pinned group and a force-closed connection never reach the host checks, so their
@@ -3142,7 +3194,8 @@ func (s *Smart) excludedForConnection(member string, metadata *C.Metadata) bool 
 		return false
 	}
 	isUDP := metadata.NetWork == C.UDP
-	if !isUDP && s.transfers.Slow(metadata.WildcardTarget, member, time.Now()) {
+	now := time.Now()
+	if !isUDP && (s.transfers.Slow(metadata.WildcardTarget, member, now) || s.ttfb.Slow(metadata.WildcardTarget, member, now)) {
 		return true
 	}
 	lookupTarget, extraTargets := failLookupTargets(metadata, isUDP)
@@ -3358,6 +3411,114 @@ func (s *Smart) selectHostRecoveryItems(toCheck map[string]map[string]string, av
 		result = append(result, eligible[(start+i)%len(eligible)])
 	}
 	return result
+}
+
+// noteFirstByte records TCP time-to-first-byte for the site and rules out
+// nodes that consistently respond slowly after completing the handshake.
+func (s *Smart) noteFirstByte(metadata *C.Metadata, member string, took time.Duration) {
+	if metadata == nil || metadata.WildcardTarget == "" || s.selected != "" {
+		return
+	}
+	if len(s.GetProxies(false)) < 2 {
+		return
+	}
+	site, target := metadata.WildcardTarget, metadata.SmartTarget
+	verdict, best := s.ttfb.Note(site, member, took, time.Now())
+	if verdict == smart.TTFBFine || !s.beginBackgroundWork() {
+		return
+	}
+	go func() {
+		defer s.finishBackgroundWork()
+		detail := fmt.Sprintf("first byte took %s, the site's best is %s", took.Round(time.Millisecond), best.Round(time.Millisecond))
+		if verdict == smart.TTFBSiteSlow {
+			s.decide(smart.Decision{Kind: smart.DecisionSiteSlow, Target: site, To: member, Detail: detail})
+			return
+		}
+		closed := 0
+		if !s.sticky {
+			closed = s.closeSiteConnections(target, site, member)
+		}
+		s.decide(smart.Decision{Kind: smart.DecisionSlowTTFB, Target: site, From: member, Closed: closed, Detail: detail})
+	}()
+}
+
+// BlockedEntries summarizes currently active node-level blocks and site-level
+// slow-transfer / slow-ttfb exclusions for the dashboard.
+func (s *Smart) BlockedEntries() []smart.BlockedEntry {
+	now := time.Now()
+	var entries []smart.BlockedEntry
+	for node, blocked := range s.store.GetBlockedNodes(s.Name(), s.configName) {
+		if blocked {
+			entries = append(entries, smart.BlockedEntry{
+				Node:   node,
+				Reason: smart.DecisionDegraded,
+			})
+		}
+	}
+	entries = append(entries, s.transfers.ActiveRules(now)...)
+	entries = append(entries, s.ttfb.ActiveRules(now)...)
+	return entries
+}
+
+// ResetSmart clears temporary blocks/pins manually. When node is set, it
+// unblocks that node and resets its stability/slow history; when target is set,
+// it clears the target's unwrap pin and site-level slow rulings; when both are
+// empty, it clears all temporary blocks and site-level rulings in this group.
+func (s *Smart) ResetSmart(target, node string) int {
+	target = strings.TrimSpace(target)
+	node = strings.TrimSpace(node)
+	cleared := 0
+	if node != "" {
+		s.store.UpdateBlockedNodesCache(s.Name(), s.configName, map[string]*smart.NodeState{
+			node: {Name: node, BlockedUntil: 0},
+		})
+		s.store.UpdateNodeState(s.Name(), s.configName, node, func(ns *smart.NodeState) {
+			ns.BlockedUntil = 0
+		})
+		s.stability.Reset(node)
+		cleared += s.transfers.ClearNode(node)
+		cleared += s.ttfb.ClearNode(node)
+		cleared++
+	}
+	if target != "" {
+		baseTarget := strings.TrimPrefix(strings.TrimPrefix(target, "tcp:"), "udp:")
+		s.dropUnwrapPins(baseTarget)
+		if target != baseTarget {
+			s.store.DeleteUnwrapResult(s.Name(), s.configName, target)
+		}
+		cleared += s.transfers.ClearSite(baseTarget)
+		cleared += s.ttfb.ClearSite(baseTarget)
+		cleared++
+	}
+	if node == "" && target == "" {
+		updates := make(map[string]*smart.NodeState)
+		for name, blocked := range s.store.GetBlockedNodes(s.Name(), s.configName) {
+			if blocked {
+				updates[name] = &smart.NodeState{Name: name, BlockedUntil: 0}
+				s.store.UpdateNodeState(s.Name(), s.configName, name, func(ns *smart.NodeState) {
+					ns.BlockedUntil = 0
+				})
+				cleared++
+			}
+		}
+		if len(updates) > 0 {
+			s.store.UpdateBlockedNodesCache(s.Name(), s.configName, updates)
+		}
+		s.stability.Reset("")
+		cleared += s.transfers.ClearAll()
+		cleared += s.ttfb.ClearAll()
+	}
+	detail := "all"
+	switch {
+	case node != "" && target != "":
+		detail = "node+target"
+	case node != "":
+		detail = "node"
+	case target != "":
+		detail = "target"
+	}
+	s.decide(smart.Decision{Kind: smart.DecisionManualReset, Target: target, From: node, Detail: detail})
+	return cleared
 }
 
 func (s *Smart) recordHostRecoveryResult(key string, success bool, now time.Time) {

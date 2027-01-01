@@ -30,6 +30,7 @@ func groupRouter() http.Handler {
 		r.Get("/delay", getGroupDelay)
 		r.Get("/weights", getGroupWeights)
 		r.Get("/decisions", getGroupDecisions)
+		r.Post("/reset", resetSmartGroup)
 	})
 	return r
 }
@@ -117,6 +118,32 @@ func getGroupDecisions(w http.ResponseWriter, r *http.Request) {
 	}
 	render.JSON(w, r, render.M{
 		"decisions": smartGroup.Decisions(),
+		"blocked":   smartGroup.BlockedEntries(),
+	})
+}
+
+func resetSmartGroup(w http.ResponseWriter, r *http.Request) {
+	proxy := r.Context().Value(CtxKeyProxy).(C.Proxy)
+	smartGroup, ok := proxy.Adapter().(*outboundgroup.Smart)
+	if !ok {
+		render.Status(r, http.StatusBadRequest)
+		render.JSON(w, r, render.M{
+			"ok":    false,
+			"error": "Not a Smart group",
+		})
+		return
+	}
+	var body struct {
+		Target string `json:"target"`
+		Node   string `json:"node"`
+	}
+	if r.Body != nil {
+		_ = render.DecodeJSON(r.Body, &body)
+	}
+	cleared := smartGroup.ResetSmart(body.Target, body.Node)
+	render.JSON(w, r, render.M{
+		"ok":      true,
+		"cleared": cleared,
 	})
 }
 

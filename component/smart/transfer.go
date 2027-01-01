@@ -130,7 +130,9 @@ func (w *TransferWatch) Note(site, node string, took time.Duration, now time.Tim
 	}
 	state.strikes = transferSlowStrikes - 1
 	state.until = now.Add(transferNodeTTL)
-	w.ruledUntil.Store(state.until.UnixNano())
+	if w.ruledUntil.Load() < state.until.UnixNano() {
+		w.ruledUntil.Store(state.until.UnixNano())
+	}
 	return TransferNodeSlow, best
 }
 
@@ -171,6 +173,66 @@ func (w *TransferWatch) Slow(site, node string, now time.Time) bool {
 		}
 	}
 	return false
+}
+
+func (w *TransferWatch) ActiveRules(now time.Time) []BlockedEntry {
+	if w.ruledUntil.Load() <= now.UnixNano() {
+		return nil
+	}
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+
+	var entries []BlockedEntry
+	for site, st := range w.sites {
+		for node, state := range st.nodes {
+			if state.until.After(now) {
+				entries = append(entries, BlockedEntry{
+					Node:   node,
+					Target: site,
+					Reason: DecisionSlowTransfer,
+					Until:  state.until,
+				})
+			}
+		}
+	}
+	return entries
+}
+
+func (w *TransferWatch) ClearSite(site string) int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	st := w.sites[site]
+	if st == nil {
+		return 0
+	}
+	cleared := len(st.nodes)
+	delete(w.sites, site)
+	return cleared
+}
+
+func (w *TransferWatch) ClearNode(node string) int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	cleared := 0
+	for _, st := range w.sites {
+		if _, ok := st.nodes[node]; ok {
+			delete(st.nodes, node)
+			cleared++
+		}
+	}
+	return cleared
+}
+
+func (w *TransferWatch) ClearAll() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	cleared := 0
+	for _, st := range w.sites {
+		cleared += len(st.nodes)
+	}
+	clear(w.sites)
+	w.ruledUntil.Store(0)
+	return cleared
 }
 
 func (w *TransferWatch) site(site string, now time.Time) *transferSite {

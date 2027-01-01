@@ -13,6 +13,10 @@ const (
 	DecisionDegraded = "degraded"
 	// DecisionSlowTransfer: a node was ruled out for a site for delivering it slowly.
 	DecisionSlowTransfer = "slow-transfer"
+	// DecisionSlowTTFB: a node was ruled out for a site for slow first-byte replies.
+	DecisionSlowTTFB = "slow-ttfb"
+	// DecisionManualReset: a user cleared blocks or pins manually.
+	DecisionManualReset = "manual-reset"
 	// DecisionSiteSlow: a site turned out as slow through a second node, and
 	// the node ruled out for it was released.
 	DecisionSiteSlow = "site-slow"
@@ -33,6 +37,14 @@ type Decision struct {
 	// Closed counts the live connections the group closed so they would redial.
 	Closed int    `json:"closed"`
 	Detail string `json:"detail,omitempty"`
+}
+
+// BlockedEntry describes one active temporary block or site-level exclusion.
+type BlockedEntry struct {
+	Node   string    `json:"node"`
+	Target string    `json:"target,omitempty"`
+	Reason string    `json:"reason"`
+	Until  time.Time `json:"until,omitempty"`
 }
 
 // DecisionLog keeps a group's most recent decisions. It is ready to use as its

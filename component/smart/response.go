@@ -156,7 +156,7 @@ type (
 // itself may record a block, a redirect that leaves the host must neither record nor clear.
 func ClassifyResponse(status int, header http.Header, body []byte, now time.Time) Verdict {
 	switch {
-	case isChallenge(header):
+	case isChallenge(header) || isChallengeBody(header, body):
 		return record(probeDefaultBlockTTL, ReasonChallenge)
 	case status == http.StatusTooManyRequests:
 		return record(rateLimitTTL(header, now), "rate limited")
@@ -173,7 +173,11 @@ func ClassifyResponse(status int, header http.Header, body []byte, now time.Time
 	case status == http.StatusMisdirectedRequest:
 		return ignore("misdirected request")
 	case status >= 300 && status < 400:
-		if IsRegionUnavailableLocation(header.Get("Location")) {
+		loc := header.Get("Location")
+		if isChallengeLocation(loc) {
+			return record(probeDefaultBlockTTL, ReasonChallenge)
+		}
+		if IsRegionUnavailableLocation(loc) {
 			return record(probeRegionalBlockTTL, ReasonRegionUnavailable)
 		}
 		return ignore("redirect")
@@ -271,6 +275,35 @@ func isEdgeAnswer(body []byte) bool {
 	return bytes.Contains(body, []byte("cf-error-details")) ||
 		bytes.Contains(body, []byte("cf-error-overview")) ||
 		bytes.Contains(body, []byte("cf.errors.css"))
+}
+
+func isChallengeLocation(location string) bool {
+	if location == "" {
+		return false
+	}
+	loc := strings.ToLower(location)
+	return strings.Contains(loc, "google.com/sorry") ||
+		strings.Contains(loc, "ipv4.google.com/sorry") ||
+		strings.Contains(loc, "ipv6.google.com/sorry") ||
+		strings.Contains(loc, "/sorry/index")
+}
+
+func isChallengeBody(header http.Header, body []byte) bool {
+	if len(body) == 0 {
+		return false
+	}
+	lower := bytes.ToLower(body)
+	if bytes.Contains(lower, []byte("unusual traffic from your computer network")) {
+		return true
+	}
+	if header != nil && header.Get("Cf-Ray") != "" {
+		if bytes.Contains(lower, []byte("/cdn-cgi/challenge-platform")) ||
+			bytes.Contains(lower, []byte("cf-chl-bypass")) ||
+			bytes.Contains(lower, []byte("just a moment...")) {
+			return true
+		}
+	}
+	return false
 }
 
 func isChallenge(header http.Header) bool {

@@ -254,12 +254,40 @@ func TestColdStartHashDoesNotTriggerOutsideTheColdPath(t *testing.T) {
 	s := coldStartGroup(t, fmt.Sprintf("cold-scoped-%d", capabilityTestSequence.Add(1)))
 	all := coldStartProxies(400)
 
-	// N == maxSelected: not a cold start
-	small := coldStartProxies(maxSelected)
+	// N < coldStartMinPool: not a cold start
+	small := coldStartProxies(coldStartMinPool - 1)
 	metadata, wildcard := coldStartTarget(1)
 	selected, _ := s.filterProxies(metadata, wildcard, nil, nil, small, maxSelected, false, true)
 	if selected[0].Name() != "node-000" {
-		t.Fatalf("a pool of %d nodes should keep subscription order, got %q first", maxSelected, selected[0].Name())
+		t.Fatalf("a pool of %d nodes should keep subscription order, got %q first", coldStartMinPool-1, selected[0].Name())
+	}
+
+	// Small region pool (e.g. 5 nodes >= coldStartMinPool) still spreads.
+	medium := coldStartProxies(5)
+	seenMedium := map[string]bool{}
+	for i := range 30 {
+		md, wc := coldStartTarget(i)
+		got, _ := s.filterProxies(md, wc, nil, nil, medium, maxSelected, false, true)
+		seenMedium[got[0].Name()] = true
+	}
+	if len(seenMedium) < 3 {
+		t.Fatalf("small pool of 5 nodes should spread cold starts, got %d distinct picks: %v", len(seenMedium), seenMedium)
+	}
+
+	// policy-priority tiers still dominate during cold start, while HRW spreads within a tier.
+	prioGroup := coldStartGroup(t, fmt.Sprintf("cold-prio-%d", capabilityTestSequence.Add(1)))
+	prioGroup.applyPolicyPriority("node-00[0-3]:2.0")
+	tierSeen := map[string]bool{}
+	for i := range 30 {
+		md, wc := coldStartTarget(i)
+		got, _ := prioGroup.filterProxies(md, wc, nil, nil, all, maxSelected, false, true)
+		tierSeen[got[0].Name()] = true
+		if got[0].Name() > "node-003" {
+			t.Fatalf("cold-start HRW bypassed priority tier: picked %q first", got[0].Name())
+		}
+	}
+	if len(tierSeen) < 2 {
+		t.Fatalf("cold-start HRW should spread within the top priority tier, got %v", tierSeen)
 	}
 
 	// one measured latency: the measured node leads, the hash stays out
